@@ -28,9 +28,8 @@ export function managerCommand(name, { env = process.env } = {}) {
   const rawPath = env[pathKeyOf(env)] ?? '';
   const pathDirs = splitPathEnv(rawPath);
   const home = homedir();
-  // An explicit PATH is authoritative. Searching well-known global locations as
-  // a second pass makes isolated callers (and packaged hosts) unexpectedly run
-  // a different user's npm instead of the manager they selected.
+  // An explicit PATH is authoritative. Fallback locations are for hosts that
+  // provide no PATH at all; do not escape a caller's isolated environment.
   const fallbackDirs = rawPath === ''
     ? (process.platform === 'win32'
       ? [
@@ -79,14 +78,20 @@ export function managerCommand(name, { env = process.env } = {}) {
 const run = promisify(execFile);
 
 async function stopWindowsManager(child, keep) {
+  // Killing only the wrapper first loses the tree and can leave inherited pipes open.
   if (child.pid && child.exitCode === null && child.signalCode === null) {
     try {
-      await run(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 5000 });
+      await run(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'],
+        { windowsHide: true, timeout: 5000 });
     } catch (error) {
-      if (child.exitCode === null && child.signalCode === null) { keep(error.message); child.kill('SIGKILL'); }
+      if (child.exitCode === null && child.signalCode === null) {
+        keep(error.message);
+        child.kill('SIGKILL');
+      }
     }
   }
-  child.stdout.destroy(); child.stderr.destroy();
+  child.stdout.destroy();
+  child.stderr.destroy();
 }
 
 export function runManager(manager, args, { cwd, signal, onLine, env = process.env } = {}) {
@@ -96,52 +101,104 @@ export function runManager(manager, args, { cwd, signal, onLine, env = process.e
     const keep = raw => {
       const line = cleanAgentDiagnostic(raw);
       if (!line.trim()) return;
-      failureCode = /^npm (?:ERR!|error) code ([A-Z0-9_]+)/.exec(line)?.[1] ?? /\b(ERR_PNPM_[A-Z0-9_]+)\b/.exec(line)?.[1] ?? failureCode;
-      if (line.includes('ERR_PNPM_META_FETCH_FAIL')) failureCode = line.match(/\bE[A-Z_]+\b/g)?.find(code => NETWORK_ERRORS.has(code)) ?? failureCode;
+      failureCode = /^npm (?:ERR!|error) code ([A-Z0-9_]+)/.exec(line)?.[1]
+        ?? /\b(ERR_PNPM_[A-Z0-9_]+)\b/.exec(line)?.[1] ?? failureCode;
+      if (line.includes('ERR_PNPM_META_FETCH_FAIL')) {
+        // This wrapper also covers non-network failures; only an explicit
+        // network reason on the same error line permits a mirror attempt.
+        failureCode = line.match(/\bE[A-Z_]+\b/g)?.find(code => NETWORK_ERRORS.has(code)) ?? failureCode;
+      }
       lifecycle ||= /^npm (?:ERR!|error) command\b/.test(line) || /\b(?:ELIFECYCLE|ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL)\b/.test(line);
-      tail.push(line); if (tail.length > 20) tail.shift(); onLine?.(line);
+      tail.push(line);
+      if (tail.length > 20) tail.shift();
+      onLine?.(line);
     };
     if (signal?.aborted) { resolve({ code: null, tail }); return; }
     const grouped = process.platform !== 'win32';
-    try { child = spawn(manager.file, [...manager.args, ...args], { cwd, env: injectNodeDir(env), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: grouped }); }
-    catch (error) { keep(error.message); resolve({ code: null, tail }); return; }
-    const terminate = name => { if (!child.pid) return; try { process.kill(-child.pid, name); } catch (error) { if (error.code !== 'ESRCH') keep(error.message); } };
-    const groupAlive = () => { try { process.kill(-child.pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } };
+    try {
+      child = spawn(manager.file, [...manager.args, ...args], { cwd, env: injectNodeDir(env), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: grouped });
+    } catch (error) {
+      keep(error.message);
+      resolve({ code: null, tail });
+      return;
+    }
+    const terminate = name => {
+      if (!child.pid) return;
+      try {
+        process.kill(-child.pid, name);
+      } catch (error) { if (error.code !== 'ESRCH') keep(error.message); }
+    };
+    const groupAlive = () => {
+      try { process.kill(-child.pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
+    };
     const abort = () => {
       if (!grouped) { stopping = stopWindowsManager(child, keep); return; }
-      terminate('SIGTERM'); killTimer = setTimeout(() => { killTimer = undefined; terminate('SIGKILL'); if (closed) resolve(closed); }, STOP_GRACE_MS); killTimer.unref?.();
+      terminate('SIGTERM');
+      // Await close, even when the package manager ignores graceful shutdown.
+      killTimer = setTimeout(() => {
+        killTimer = undefined;
+        terminate('SIGKILL');
+        if (closed) resolve(closed);
+      }, STOP_GRACE_MS);
+      killTimer.unref?.();
     };
     signal?.addEventListener('abort', abort, { once: true });
     for (const [name, stream] of [['stdout', child.stdout], ['stderr', child.stderr]]) {
       let pending = '';
       const flush = () => { if (name === 'stdout' && pending.trim()) stdout = pending.trim(); keep(pending); pending = ''; };
-      stream.setEncoding('utf8'); stream.on('data', chunk => { const lines = chunk.split(/\r?\n/); for (let i = 0; i < lines.length; i += 1) { pending = (pending + lines[i]).slice(0, 4096); if (i < lines.length - 1) flush(); } });
+      stream.setEncoding('utf8');
+      stream.on('data', chunk => {
+        const lines = chunk.split(/\r?\n/);
+        for (let i = 0; i < lines.length; i += 1) {
+          pending = (pending + lines[i]).slice(0, 4096);
+          if (i < lines.length - 1) flush();
+        }
+      });
       stream.on('end', () => { if (pending) flush(); });
     }
     child.on('error', error => keep(error.message));
-    child.on('close', async code => { signal?.removeEventListener('abort', abort); if (stopping) await stopping; closed = { code, tail, failureCode, lifecycle, stdout }; if (killTimer && child.pid && groupAlive()) { killTimer.ref?.(); return; } clearTimeout(killTimer); resolve(closed); });
+    child.on('close', async code => {
+      signal?.removeEventListener('abort', abort);
+      if (stopping) await stopping;
+      closed = { code, tail, failureCode, lifecycle, stdout };
+      // A cancelled manager can exit and leave the rest of its group running: kill that at the deadline.
+      if (killTimer && child.pid && groupAlive()) { killTimer.ref?.(); return; }
+      clearTimeout(killTimer);
+      resolve(closed);
+    });
   });
 }
 
+/** An explicit scoped or private registry stays authoritative. */
 async function canUseMirror(manager, packages, options) {
   const scopes = new Set(packages.filter(pkg => pkg.name.startsWith('@')).map(pkg => pkg.name.split('/')[0]));
-  for (const scope of scopes) { const result = await runManager(manager, ['config', 'get', `${scope}:registry`], options); if (result.code !== 0 || !['', 'undefined', 'null'].includes(result.stdout)) return false; }
+  for (const scope of scopes) {
+    const result = await runManager(manager, ['config', 'get', `${scope}:registry`], options);
+    if (result.code !== 0 || !['', 'undefined', 'null'].includes(result.stdout)) return false;
+  }
   const registry = await runManager(manager, ['config', 'get', 'registry'], options);
   return registry.code === 0 && registry.stdout.replace(/\/?$/, '/') === NPMJS;
 }
 
+/** Completion is reported by the caller after checking its installed component. */
 export async function installPackages(packages, { directory, global = false, signal, onProgress, env = process.env } = {}) {
   const manager = managerCommand('npm', { env }) ?? (global ? undefined : managerCommand('pnpm', { env }));
   if (!manager) return { code: null, tail: [global ? 'npm was not found on this host.' : 'Neither npm nor pnpm was found on this host.'] };
   const progress = (stage, details = {}) => onProgress?.({ stage, manager: manager.name, ...details });
-  progress('starting'); const options = { cwd: directory, signal, env };
+  progress('starting');
+  const options = { cwd: directory, signal, env };
   const mirror = await canUseMirror(manager, packages, options);
   const specs = packages.map(pkg => `${pkg.name}@${pkg.version}`);
-  const args = global ? ['install', '--global', '--no-audit', '--no-fund', '--save-exact', '--include=optional', ...specs]
-    : manager.name === 'npm' ? ['install', '--prefix', directory, '--no-audit', '--no-fund', '--omit=dev', '--save-exact', ...specs]
+  const args = global
+    ? ['install', '--global', '--no-audit', '--no-fund', '--save-exact', '--include=optional', ...specs]
+    : manager.name === 'npm'
+      ? ['install', '--prefix', directory, '--no-audit', '--no-fund', '--omit=dev', '--save-exact', ...specs]
       : ['add', '--dir', directory, '--prod', '--save-exact', '--reporter=append-only', ...specs];
   const run = extra => runManager(manager, [...args, ...extra], { ...options, onLine: text => progress('output', { text }) });
   let result = await run([]);
-  if (result.code !== 0 && mirror && !signal?.aborted && !result.lifecycle && DOWNLOAD_ERRORS.has(result.failureCode)) { progress('retrying', { registry: MIRROR }); result = await run([`--registry=${MIRROR}`]); }
+  if (result.code !== 0 && mirror && !signal?.aborted && !result.lifecycle && DOWNLOAD_ERRORS.has(result.failureCode)) {
+    progress('retrying', { registry: MIRROR });
+    result = await run([`--registry=${MIRROR}`]);
+  }
   return { ...result, manager };
 }
