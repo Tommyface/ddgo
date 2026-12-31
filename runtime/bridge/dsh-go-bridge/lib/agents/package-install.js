@@ -28,22 +28,26 @@ export function managerCommand(name, { env = process.env } = {}) {
   const rawPath = env[pathKeyOf(env)] ?? '';
   const pathDirs = splitPathEnv(rawPath);
   const home = homedir();
-  const fallbackDirs = rawPath === '' ? [] : (process.platform === 'win32'
-    ? [
-      env.APPDATA && join(env.APPDATA, 'npm'),
-      env.PNPM_HOME,
-      env.LOCALAPPDATA && join(env.LOCALAPPDATA, 'pnpm'),
-      env.VOLTA_HOME && join(env.VOLTA_HOME, 'bin'),
-      join(home, '.volta', 'bin'),
-      'C:\\Program Files\\nodejs',
-    ]
-    : [
-      join(home, '.local', 'share', 'pnpm'),
-      join(home, 'Library', 'pnpm'),
-      join(home, '.volta', 'bin'),
-      '/opt/homebrew/bin',
-      '/usr/local/bin',
-    ]).filter(Boolean);
+  // An explicit PATH is authoritative. Fallback locations are for hosts that
+  // provide no PATH at all; do not escape a caller's isolated environment.
+  const fallbackDirs = rawPath === ''
+    ? (process.platform === 'win32'
+      ? [
+        env.APPDATA && join(env.APPDATA, 'npm'),
+        env.PNPM_HOME,
+        env.LOCALAPPDATA && join(env.LOCALAPPDATA, 'pnpm'),
+        env.VOLTA_HOME && join(env.VOLTA_HOME, 'bin'),
+        join(home, '.volta', 'bin'),
+        'C:\\Program Files\\nodejs',
+      ]
+      : [
+        join(home, '.local', 'share', 'pnpm'),
+        join(home, 'Library', 'pnpm'),
+        join(home, '.volta', 'bin'),
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+      ]).filter(Boolean)
+    : [];
   for (const directory of dedupePathEntries([...pathDirs, ...fallbackDirs])) {
     for (const suffix of process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : ['']) {
       const file = join(directory, `${name}${suffix}`);
