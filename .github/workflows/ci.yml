@@ -212,7 +212,13 @@ jobs:
           flutter analyze --no-pub
           python3 tool/l10n_merge.py
           git diff --exit-code -- lib/l10n
+      - name: Install Android Core test fonts
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
       - name: Android core entry points
+        env:
+          DSH_TEST_FONT_DIR: /usr/share/fonts/opentype/noto
         run: flutter test --no-pub --dart-define=DSH_ANDROID_CORE=true test/modes/slim_mode_test.dart test/onboarding/local_optional_test.dart
       # Her stage's own contracts: render budget, the float window (stage.js run against
       # fake device boundaries), and the model replay, whose adapt checker runs on this job's Dart.
